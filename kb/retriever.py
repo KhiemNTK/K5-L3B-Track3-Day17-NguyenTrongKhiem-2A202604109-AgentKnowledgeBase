@@ -141,9 +141,9 @@ class Retriever:
 
 
 @lru_cache(maxsize=4)
-def get_retriever(strategy: str = "heading") -> Retriever:
+def get_retriever(strategy: str = "heading", *, use_embeddings: bool | None = None) -> Retriever:
     from .chunking import build_chunks
-    return Retriever(build_chunks(strategy))
+    return Retriever(build_chunks(strategy), use_embeddings=use_embeddings)
 
 
 if __name__ == "__main__":
