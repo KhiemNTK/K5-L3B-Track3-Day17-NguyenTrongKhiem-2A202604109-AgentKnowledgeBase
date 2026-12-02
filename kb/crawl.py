@@ -28,6 +28,7 @@ import time
 import urllib.request
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from . import config
@@ -176,17 +177,18 @@ def render(page: dict) -> str:
     return "\n".join(head) + "\n" + page["markdown"]
 
 
-def read_page(path) -> dict:
+def read_page(path: str | Path) -> dict:
     """Inverse of render(): parse a data/raw/*.md file back into a dict."""
-    text = open(path, encoding="utf-8").read()
+    path = Path(path)
+    text = path.read_text(encoding="utf-8")
     _, header, body = text.split("---\n", 2)
     meta = {}
     for line in header.strip().splitlines():
-        key, _, value = line.partition(": ")
+        key, _, value = line.partition(":")
         meta[key.strip()] = value.strip()
     for key in ("links", "symbols"):
         meta[key] = [v for v in meta.get(key, "").split(", ") if v]
-    meta["slug"] = str(path).rsplit("/", 1)[-1][:-3]
+    meta["slug"] = path.stem
     meta["markdown"] = body
     return meta
 

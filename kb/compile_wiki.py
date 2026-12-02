@@ -78,27 +78,40 @@ Structure:
 ## Related topics
 - <topic ids>"""
 
-NOTES_FILE = config.OUT / "page_notes.json"
-
-
 # ------------------------------------------------------------------- 1. enrich
 def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {topic}: {description}" for topic, description in TOPICS.items())
+    markdown = page["markdown"][:6000]
+    prompt = (f"Available topics:\n{topic_list}\n\n"
+              f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page['section']}\n\n{markdown}")
+    raw = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1000)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+
+    summary = data.get("summary")
+    topics = _strings(data.get("topics"))
+    fallback = "examples" if page["section"] == "examples" else "getting-started"
+    return {
+        "summary": summary.strip() if isinstance(summary, str) and summary.strip() else page["title"],
+        "topics": [topic for topic in topics if topic in TOPICS][:3] or [fallback],
+        "facts": _strings(data.get("facts"))[:10],
+    }
+
+
+def _strings(items: object) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    return list(dict.fromkeys(item.strip() for item in items if isinstance(item, str) and item.strip()))
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
-    todo = [p for p in pages if p["slug"] not in cached]
-    if todo:
-        print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
-        for page, notes in zip(todo, llm.pmap(page_notes, todo)):
-            cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
-    return {p["slug"]: cached[p["slug"]] for p in pages}
+    print(f"  enriching {len(pages)} pages with {config.WORKERS} workers ...")
+    # The LLM cache keys on the actual prompt and replays usage on cache hits.
+    return {page["slug"]: notes for page, notes in zip(pages, llm.pmap(page_notes, pages))}
 
 
 # -------------------------------------------------------------------- 2. dedup
@@ -115,8 +128,20 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    duplicates = {}
+    canonical = []
+    for page in sorted(pages, key=lambda item: item["slug"]):
+        words = shingles(page["markdown"])
+        for slug, section, original in canonical:
+            if section == page["section"] or not words or not original:
+                continue
+            overlap = len(words & original)
+            if overlap / (len(words) + len(original) - overlap) >= threshold:
+                duplicates[page["slug"]] = slug
+                break
+        else:
+            canonical.append((page["slug"], page["section"], words))
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,12 +152,20 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    members = "\n".join(f"[{slug}] {fact}" for slug, fact in member_facts)
+    related = "\n".join(f"[{slug}] {fact}" for slug, fact in related_facts)
+    aliases = "\n".join(f"[{copy}] duplicates [{original}]" for copy, original in duplicates)
+    prompt = (f"Topic: {topic}\nDescription: {TOPICS[topic]}\n\n"
+              f"Member facts:\n{members or 'None'}\n\n"
+              f"Related facts from other pages:\n{related or 'None'}\n\n"
+              f"Duplicate page aliases:\n{aliases or 'None'}")
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=3000).strip()
 
 
 def build(limit: int | None = None) -> dict:
-    pages = load_pages()[:limit] if limit else load_pages()
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be a positive page count")
+    pages = load_pages()[:limit]
     llm.reset_usage()
     notes = enrich(pages)
     dup = find_near_duplicates(pages)
@@ -140,6 +173,8 @@ def build(limit: int | None = None) -> dict:
 
     # all facts, searchable, for cross-topic lookups
     all_facts = [(slug, f) for slug, n in notes.items() if slug not in dup for f in n["facts"]]
+    if not all_facts:
+        raise RuntimeError("Wiki enrichment returned no usable facts")
     fact_index = BM25([tokenize(f) for _, f in all_facts])
 
     by_topic: dict[str, list[str]] = defaultdict(list)
@@ -152,6 +187,8 @@ def build(limit: int | None = None) -> dict:
         members = [(s, f) for s in slugs if s not in dup for f in notes[s]["facts"]]
         query = tokenize(TOPICS[topic] + " " + " ".join(f for _, f in members)[:1500])
         related = [all_facts[i] for i, _ in fact_index.top(query, 40) if all_facts[i][0] not in slugs][:15]
+        if not members and not related:
+            continue
         dups = [(d, c) for d, c in dup.items() if d in slugs or c in slugs]
         jobs.append((topic, members, related, dups))
     print(f"  compiling {len(jobs)} topic articles ...")
@@ -162,19 +199,23 @@ def build(limit: int | None = None) -> dict:
     lint = []
     for (topic, *_), text in zip(jobs, articles):
         (config.WIKI_DIR / f"{topic}.md").write_text(text + "\n", encoding="utf-8")
-        lint += [f"- **{topic}**: {line.lstrip('- ').strip()}" for line in text.splitlines()
-                 if "CONFLICT" in line.upper() and line.lstrip().startswith("-")]
+        for line in text.splitlines():
+            claim = line.strip().removeprefix("- ").strip()
+            if claim.upper().startswith("CONFLICT:"):
+                lint.append(f"- **{topic}**: {claim}")
     index = ["# Graph Nexus wiki — index", "", "## Topics", ""]
-    index += [f"- [{t}]({t}.md) — {TOPICS[t]} ({len(by_topic[t])} pages)" for t in sorted(by_topic)]
+    index += [f"- [{t}]({t}.md) — {TOPICS[t]} ({len(by_topic[t])} pages)" for t, *_ in jobs]
     index += ["", "## Pages", ""]
     index += [f"- {s}: {n['summary']} (topics: {', '.join(n['topics'])})"
               + (f" — duplicate of {dup[s]}" if s in dup else "") for s, n in sorted(notes.items())]
     (config.WIKI_DIR / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
     (config.WIKI_DIR / "_lint.md").write_text("# Lint: conflicts found while compiling\n\n"
                                               + ("\n".join(lint) or "None found.") + "\n", encoding="utf-8")
+    _wiki_retriever.cache_clear()
     u = llm.reset_usage()
     stats = {"pages": len(pages), "topics": len(jobs), "duplicates": len(dup), "conflict_lines": len(lint),
-             "calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+             "calls": u.calls, "cached_calls": u.cached_calls,
+             "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
     if limit:
         print(f"  WARNING: data/wiki now covers only {len(pages)} pages (smoke test, cost not recorded). "
@@ -186,9 +227,9 @@ def build(limit: int | None = None) -> dict:
 
 def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- 4. ask
@@ -209,8 +250,8 @@ def _wiki_retriever() -> Retriever:
 def answer(question: str, k: int = 6) -> dict:
     chunks = _wiki_retriever().search(question, k)
     context = "\n\n".join(f"[{c['slug']}] {c['text']}" for c in chunks)
-    known = {p["slug"] for p in load_pages()}
-    cited = [s for s in re.findall(r"\[([a-z0-9][a-z0-9-]*)", context) if s in known]
+    known = {path.stem for path in config.RAW_DIR.glob("*.md")}
+    cited = [s for s in re.findall(r"\[([a-z0-9][a-z0-9-]*)\]", context) if s in known]
     return {"answer": generate(question, context), "pages": list(dict.fromkeys(cited)),
             "wiki_pages": list(dict.fromkeys(c["slug"] for c in chunks)), "context_tokens": llm.approx_tokens(context)}
 

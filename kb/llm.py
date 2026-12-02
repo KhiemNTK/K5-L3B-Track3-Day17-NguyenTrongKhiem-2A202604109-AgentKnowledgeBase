@@ -45,6 +45,14 @@ class Usage:
     seconds: float = 0.0
     by_tier: dict = field(default_factory=lambda: {"strong": [0, 0], "fast": [0, 0]})
 
+    def add_call(self, tier: str, input_tokens: int, output_tokens: int, seconds: float) -> None:
+        self.calls += 1
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+        self.seconds += seconds
+        self.by_tier[tier][0] += input_tokens
+        self.by_tier[tier][1] += output_tokens
+
     def cost_usd(self) -> float:
         total = 0.0
         for tier, (tin, tout) in self.by_tier.items():
@@ -114,16 +122,19 @@ def approx_tokens(text: str) -> int:
 # --------------------------------------------------------------------------- cache
 def _load_cache() -> dict[str, dict]:
     global _cache
-    if _cache is None:
-        _cache = {}
-        if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
-                try:
-                    row = json.loads(line)
-                    _cache[row["key"]] = row
-                except (json.JSONDecodeError, KeyError):
-                    continue
-    return _cache
+    with _lock:
+        if _cache is None:
+            cache = {}
+            if _CACHE_FILE.exists():
+                with _CACHE_FILE.open(encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            row = json.loads(line)
+                            cache[row["key"]] = row
+                        except (json.JSONDecodeError, KeyError, TypeError):
+                            continue
+            _cache = cache
+        return _cache
 
 
 def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
@@ -154,18 +165,41 @@ def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
     return text, data["usage"]["input_tokens"], data["usage"]["output_tokens"]
 
 
+def _bedrock_options(model: str, max_tokens: int) -> dict:
+    options = {"inferenceConfig": {"maxTokens": max(max_tokens, THINKING_FLOOR)}}
+    if model.endswith("anthropic.claude-haiku-5-5"):
+        # Page notes and retrieval decisions are short JSON responses.
+        options["inferenceConfig"]["maxTokens"] = max_tokens
+        options["additionalModelRequestFields"] = {"thinking": {"type": "disabled"}}
+    elif model.endswith("anthropic.claude-sonnet-5-5"):
+        options["additionalModelRequestFields"] = {"output_config": {"effort": "medium"}}
+    return options
+
+
+class _IncompleteBedrockResponse(RuntimeError):
+    def __init__(self, message: str, input_tokens: int, output_tokens: int):
+        super().__init__(message)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
 def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     import boto3  # optional dependency, only needed for this provider
 
-    # Claude 5.5 models on Bedrock are served through the Mantle Messages endpoint with "anthropic."
-    # model IDs; older models work through Converse as below. No temperature, as in _anthropic.
     client = boto3.client("bedrock-runtime", region_name=os.getenv("AWS_REGION", "us-east-1"))
     resp = client.converse(
         modelId=model, system=[{"text": system}],
         messages=[{"role": "user", "content": [{"text": prompt}]}],
-        inferenceConfig={"maxTokens": max(max_tokens, THINKING_FLOOR)})
-    text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
-    return text, resp["usage"]["inputTokens"], resp["usage"]["outputTokens"]
+        **_bedrock_options(model, max_tokens))
+    content = resp.get("output", {}).get("message", {}).get("content", [])
+    text = "".join(c.get("text", "") for c in content)
+    tokens = resp.get("usage", {})
+    token_counts = tokens.get("inputTokens", 0), tokens.get("outputTokens", 0)
+    if resp.get("stopReason") == "max_tokens":
+        raise _IncompleteBedrockResponse("Bedrock reached the output token limit", *token_counts)
+    if not text.strip():
+        raise _IncompleteBedrockResponse("Bedrock returned no answer text", *token_counts)
+    return text, *token_counts
 
 
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
@@ -231,19 +265,19 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
-    cache = _load_cache()
+    cache_model = f"{provider}:{model}"
+    if provider == "bedrock":
+        options = _bedrock_options(model, max_tokens)
+        if "additionalModelRequestFields" in options:
+            cache_model += ":" + json.dumps(options, sort_keys=True)
+    key = _cache_key(cache_model, system, prompt, max_tokens)
+    cache = {} if provider == "stub" else _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
-    if use_cache and provider != "stub" and key in cache:
+    if use_cache and key in cache:
         row = cache[key]
-        u.calls += 1
         u.cached_calls += 1
-        u.input_tokens += row["in"]
-        u.output_tokens += row["out"]
-        u.by_tier[tier][0] += row["in"]
-        u.by_tier[tier][1] += row["out"]
-        u.seconds += row.get("sec", 0.0)   # replay the original latency so cached runs stay comparable
+        u.add_call(tier, row["in"], row["out"], row.get("sec", 0.0))
         return row["text"]
 
     fn = _PROVIDERS[provider]
@@ -252,24 +286,31 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
+        except _IncompleteBedrockResponse as exc:
+            u.add_call(tier, exc.input_tokens, exc.output_tokens, time.time() - t0)
+            raise
         except Exception as exc:  # retry transient errors with backoff
             if attempt == 3 or provider == "stub":
                 raise
+            if provider == "bedrock":
+                code = getattr(exc, "response", {}).get("Error", {}).get("Code", type(exc).__name__)
+                if isinstance(exc, ImportError) or code in {
+                    "AccessDeniedException", "ExpiredTokenException", "InvalidSignatureException",
+                    "NoCredentialsError", "PartialCredentialsError", "ResourceNotFoundException",
+                    "UnauthorizedException", "UnrecognizedClientException",
+                    "ValidationException",
+                }:
+                    raise
             wait = 2 ** attempt * 3
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
-    u.seconds += sec
-    u.calls += 1
-    u.input_tokens += tin
-    u.output_tokens += tout
-    u.by_tier[tier][0] += tin
-    u.by_tier[tier][1] += tout
+    u.add_call(tier, tin, tout, sec)
     if provider != "stub":
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 

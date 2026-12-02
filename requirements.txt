@@ -5,4 +5,4 @@ pytest>=8.3
 # LLM providers — install only the one you use
 # anthropic          # not needed: kb/llm.py calls the Messages API over plain HTTP
 openai>=2            # needed for LLM_PROVIDER=openai and for optional embeddings (EMBED_MODEL)
-# boto3>=1.35        # only for LLM_PROVIDER=bedrock
+# boto3>=1.39.0      # only for LLM_PROVIDER=bedrock (supports API key auth)
